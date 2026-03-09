@@ -14,6 +14,12 @@ USER_NAME="${USER_NAME:-doge}"
 USER_PASSWORD="${USER_PASSWORD:-changeme}"
 INSTALL_DOCKER="${INSTALL_DOCKER:-false}"
 BIOS_MODE="${BIOS_MODE:-true}"
+INSTALL_PROFILE="${INSTALL_PROFILE:-minimal}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROFILE_PATH="${PROFILE_PATH:-${SCRIPT_DIR}/profiles/${INSTALL_PROFILE}.sh}"
+PROFILE_PACKAGES=()
+PROFILE_SERVICES=()
+PROFILE_USER_GROUPS=(wheel)
 
 log() {
   printf '\n>>> %s\n' "$*"
@@ -28,6 +34,7 @@ require_root() {
 
 confirm_destructive() {
   echo "About to WIPE ${DISK} and install Arch Linux."
+  echo "Install profile: ${INSTALL_PROFILE}"
   read -r -p "Type YES to continue: " ans
   [[ "$ans" == "YES" ]]
 }
@@ -37,6 +44,26 @@ check_environment() {
   command -v parted >/dev/null || { echo "Missing parted." >&2; exit 1; }
   command -v mkfs.ext4 >/dev/null || { echo "Missing mkfs.ext4." >&2; exit 1; }
   [[ -b "$DISK" ]] || { echo "Disk $DISK not found." >&2; exit 1; }
+  [[ -f "$PROFILE_PATH" ]] || { echo "Profile file not found: $PROFILE_PATH" >&2; exit 1; }
+}
+
+load_profile() {
+  log "Loading profile ${INSTALL_PROFILE}"
+  # shellcheck disable=SC1090
+  source "$PROFILE_PATH"
+  if declare -F profile_init >/dev/null; then
+    profile_init
+  fi
+
+  if [[ "$INSTALL_DOCKER" == "true" ]]; then
+    PROFILE_PACKAGES+=(docker)
+    PROFILE_SERVICES+=(docker)
+    PROFILE_USER_GROUPS+=(docker)
+  fi
+
+  mapfile -t PROFILE_PACKAGES < <(printf '%s\n' "${PROFILE_PACKAGES[@]}" | awk 'NF && !seen[$0]++')
+  mapfile -t PROFILE_SERVICES < <(printf '%s\n' "${PROFILE_SERVICES[@]}" | awk 'NF && !seen[$0]++')
+  mapfile -t PROFILE_USER_GROUPS < <(printf '%s\n' "${PROFILE_USER_GROUPS[@]}" | awk 'NF && !seen[$0]++')
 }
 
 partition_disk_bios() {
@@ -51,39 +78,54 @@ partition_disk_bios() {
 
 install_base_system() {
   log "Installing base system"
-  local packages=(base linux linux-firmware networkmanager openssh sudo grub vim git)
-  if [[ "$INSTALL_DOCKER" == "true" ]]; then
-    packages+=(docker)
-  fi
+  local packages=(base linux linux-firmware sudo grub)
+  packages+=("${PROFILE_PACKAGES[@]}")
+  mapfile -t packages < <(printf '%s\n' "${packages[@]}" | awk 'NF && !seen[$0]++')
   pacstrap -K /mnt "${packages[@]}"
   genfstab -U /mnt > /mnt/etc/fstab
 }
 
 configure_system() {
   log "Configuring system"
-  arch-chroot /mnt /bin/bash <<EOF
+  local group_csv service_csv
+  group_csv="$(IFS=,; echo "${PROFILE_USER_GROUPS[*]}")"
+  service_csv="$(IFS=,; echo "${PROFILE_SERVICES[*]}")"
+
+  arch-chroot /mnt /usr/bin/env \
+    TIMEZONE="$TIMEZONE" \
+    LOCALE="$LOCALE" \
+    HOSTNAME="$HOSTNAME" \
+    ROOT_PASSWORD="$ROOT_PASSWORD" \
+    USER_NAME="$USER_NAME" \
+    USER_PASSWORD="$USER_PASSWORD" \
+    PROFILE_GROUPS="$group_csv" \
+    PROFILE_SERVICES="$service_csv" \
+    /bin/bash <<'EOF'
 set -euo pipefail
-ln -sf /usr/share/zoneinfo/${TIMEZONE} /etc/localtime
+ln -sf "/usr/share/zoneinfo/${TIMEZONE}" /etc/localtime
 hwclock --systohc
-sed -i 's/^#${LOCALE} UTF-8/${LOCALE} UTF-8/' /etc/locale.gen || true
+sed -i "s/^#${LOCALE} UTF-8/${LOCALE} UTF-8/" /etc/locale.gen || true
 locale-gen
-printf 'LANG=${LOCALE}\n' > /etc/locale.conf
+printf 'LANG=%s\n' "$LOCALE" > /etc/locale.conf
 printf 'KEYMAP=us\n' > /etc/vconsole.conf
-printf '${HOSTNAME}\n' > /etc/hostname
+printf '%s\n' "$HOSTNAME" > /etc/hostname
 cat > /etc/hosts <<HOSTS
 127.0.0.1 localhost
 ::1 localhost
 127.0.1.1 ${HOSTNAME}.localdomain ${HOSTNAME}
 HOSTS
-echo root:${ROOT_PASSWORD} | chpasswd
-useradd -m -G wheel${INSTALL_DOCKER:+,docker} -s /bin/bash ${USER_NAME} || true
-echo ${USER_NAME}:${USER_PASSWORD} | chpasswd
+echo "root:${ROOT_PASSWORD}" | chpasswd
+if ! id -u "$USER_NAME" >/dev/null 2>&1; then
+  useradd -m -G "$PROFILE_GROUPS" -s /bin/bash "$USER_NAME"
+fi
+echo "${USER_NAME}:${USER_PASSWORD}" | chpasswd
 sed -i 's/^# %wheel ALL=(ALL:ALL) ALL/%wheel ALL=(ALL:ALL) ALL/' /etc/sudoers
 mkinitcpio -P
-systemctl enable NetworkManager sshd
-if [[ "${INSTALL_DOCKER}" == "true" ]]; then
-  systemctl enable docker
-fi
+IFS=',' read -r -a services <<< "$PROFILE_SERVICES"
+for service in "${services[@]}"; do
+  [[ -n "$service" ]] || continue
+  systemctl enable "$service"
+done
 EOF
 }
 
@@ -100,7 +142,10 @@ Install complete.
 Disk: ${DISK}
 Hostname: ${HOSTNAME}
 User: ${USER_NAME}
+Profile: ${INSTALL_PROFILE}
 Docker enabled: ${INSTALL_DOCKER}
+Packages added by profile: ${PROFILE_PACKAGES[*]}
+Services enabled: ${PROFILE_SERVICES[*]}
 
 Next steps:
 1. umount -R /mnt
@@ -112,10 +157,11 @@ EOF
 main() {
   require_root
   check_environment
+  load_profile
   confirm_destructive
 
   if [[ "$BIOS_MODE" != "true" ]]; then
-    echo "This initial script currently implements BIOS/MBR flow only." >&2
+    echo "This script currently implements BIOS/MBR flow only." >&2
     exit 1
   fi
 
