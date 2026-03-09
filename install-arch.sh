@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Reusable Arch Linux install script (system install only)
-# Target: BIOS/MBR single-disk install by default
+# Supports BIOS/MBR and UEFI/GPT single-disk install flows.
 # Use ONLY on disposable/test machines unless you fully understand the disk settings.
 
 DISK="${DISK:-/dev/sda}"
@@ -13,10 +13,12 @@ ROOT_PASSWORD="${ROOT_PASSWORD:-changeme}"
 USER_NAME="${USER_NAME:-doge}"
 USER_PASSWORD="${USER_PASSWORD:-changeme}"
 INSTALL_DOCKER="${INSTALL_DOCKER:-false}"
-BIOS_MODE="${BIOS_MODE:-true}"
+BOOT_MODE="${BOOT_MODE:-bios}"
 INSTALL_PROFILE="${INSTALL_PROFILE:-minimal}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROFILE_PATH="${PROFILE_PATH:-${SCRIPT_DIR}/profiles/${INSTALL_PROFILE}.sh}"
+ROOT_PARTITION=""
+EFI_PARTITION=""
 PROFILE_PACKAGES=()
 PROFILE_SERVICES=()
 PROFILE_USER_GROUPS=(wheel)
@@ -34,6 +36,7 @@ require_root() {
 
 confirm_destructive() {
   echo "About to WIPE ${DISK} and install Arch Linux."
+  echo "Boot mode: ${BOOT_MODE}"
   echo "Install profile: ${INSTALL_PROFILE}"
   read -r -p "Type YES to continue: " ans
   [[ "$ans" == "YES" ]]
@@ -45,6 +48,10 @@ check_environment() {
   command -v mkfs.ext4 >/dev/null || { echo "Missing mkfs.ext4." >&2; exit 1; }
   [[ -b "$DISK" ]] || { echo "Disk $DISK not found." >&2; exit 1; }
   [[ -f "$PROFILE_PATH" ]] || { echo "Profile file not found: $PROFILE_PATH" >&2; exit 1; }
+  case "$BOOT_MODE" in
+    bios|uefi) ;;
+    *) echo "BOOT_MODE must be either 'bios' or 'uefi'." >&2; exit 1 ;;
+  esac
 }
 
 load_profile() {
@@ -72,13 +79,42 @@ partition_disk_bios() {
   wipefs -af "$DISK"
   parted -s "$DISK" mklabel msdos
   parted -s "$DISK" mkpart primary ext4 1MiB 100%
-  mkfs.ext4 -F "${DISK}1"
-  mount "${DISK}1" /mnt
+  ROOT_PARTITION="${DISK}1"
+  mkfs.ext4 -F "$ROOT_PARTITION"
+  mount "$ROOT_PARTITION" /mnt
+}
+
+partition_disk_uefi() {
+  log "Partitioning ${DISK} for UEFI/GPT"
+  command -v mkfs.fat >/dev/null || { echo "Missing mkfs.fat (install dosfstools in live env)." >&2; exit 1; }
+  umount -R /mnt 2>/dev/null || true
+  wipefs -af "$DISK"
+  parted -s "$DISK" mklabel gpt
+  parted -s "$DISK" mkpart ESP fat32 1MiB 513MiB
+  parted -s "$DISK" set 1 esp on
+  parted -s "$DISK" mkpart primary ext4 513MiB 100%
+  EFI_PARTITION="${DISK}1"
+  ROOT_PARTITION="${DISK}2"
+  mkfs.fat -F32 "$EFI_PARTITION"
+  mkfs.ext4 -F "$ROOT_PARTITION"
+  mount "$ROOT_PARTITION" /mnt
+  mkdir -p /mnt/boot
+  mount "$EFI_PARTITION" /mnt/boot
+}
+
+partition_disk() {
+  case "$BOOT_MODE" in
+    bios) partition_disk_bios ;;
+    uefi) partition_disk_uefi ;;
+  esac
 }
 
 install_base_system() {
   log "Installing base system"
   local packages=(base linux linux-firmware sudo grub)
+  if [[ "$BOOT_MODE" == "uefi" ]]; then
+    packages+=(efibootmgr)
+  fi
   packages+=("${PROFILE_PACKAGES[@]}")
   mapfile -t packages < <(printf '%s\n' "${packages[@]}" | awk 'NF && !seen[$0]++')
   pacstrap -K /mnt "${packages[@]}"
@@ -135,11 +171,25 @@ install_bootloader_bios() {
   arch-chroot /mnt grub-mkconfig -o /boot/grub/grub.cfg
 }
 
+install_bootloader_uefi() {
+  log "Installing GRUB for UEFI"
+  arch-chroot /mnt grub-install --target=x86_64-efi --efi-directory=/boot --bootloader-id=GRUB
+  arch-chroot /mnt grub-mkconfig -o /boot/grub/grub.cfg
+}
+
+install_bootloader() {
+  case "$BOOT_MODE" in
+    bios) install_bootloader_bios ;;
+    uefi) install_bootloader_uefi ;;
+  esac
+}
+
 finish_message() {
   cat <<EOF
 
 Install complete.
 Disk: ${DISK}
+Boot mode: ${BOOT_MODE}
 Hostname: ${HOSTNAME}
 User: ${USER_NAME}
 Profile: ${INSTALL_PROFILE}
@@ -159,16 +209,10 @@ main() {
   check_environment
   load_profile
   confirm_destructive
-
-  if [[ "$BIOS_MODE" != "true" ]]; then
-    echo "This script currently implements BIOS/MBR flow only." >&2
-    exit 1
-  fi
-
-  partition_disk_bios
+  partition_disk
   install_base_system
   configure_system
-  install_bootloader_bios
+  install_bootloader
   finish_message
 }
 
